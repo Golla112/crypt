@@ -828,9 +828,18 @@ func makeContainer(srcDir, outFile string, removeSrc, verify bool) error {
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 
+	// Se dobbiamo cancellare gli originali, prima controlliamo che dentro
+	// si possa cifrare tutto: una voce saltata andrebbe persa.
+	if removeSrc {
+		if err := checkFolderForRemoval(srcAbs); err != nil {
+			return err
+		}
+	}
+
 	fmt.Println("Preparo la lista dei file...")
 	tw := tar.NewWriter(tmp)
 	count := 0
+	seen := 0
 	walkErr := filepath.WalkDir(srcAbs, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -880,6 +889,10 @@ func makeContainer(srcDir, outFile string, removeSrc, verify bool) error {
 			return err
 		}
 		count++
+		seen++
+		if seen%5000 == 0 {
+			fmt.Printf("... %d file aggiunti\n", seen)
+		}
 		return nil
 	})
 	if walkErr != nil {
@@ -1124,6 +1137,46 @@ func fileHash(path string) (string, int64, error) {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// checkFolderForRemoval controlla che dentro la cartella non ci siano voci che
+// il contenitore non salva (collegamenti, file speciali, il programma stesso).
+// Se ce ne sono, la cartella non va cancellata: i file andrebbero persi.
+func checkFolderForRemoval(srcAbs string) error {
+	var problemi []string
+	err := filepath.WalkDir(srcAbs, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		switch {
+		case isSelf(p):
+			problemi = append(problemi, p+" (e' il programma)")
+		case d.Type()&os.ModeSymlink != 0:
+			problemi = append(problemi, p+" (collegamento)")
+		case !d.Type().IsRegular():
+			problemi = append(problemi, p+" (file speciale)")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(problemi) == 0 {
+		return nil
+	}
+	estremi := problemi
+	if len(estremi) > 5 {
+		estremi = estremi[:5]
+	}
+	voce := "voci"
+	if len(problemi) == 1 {
+		voce = "voce"
+	}
+	return fmt.Errorf("in questa cartella c'e' %d %s che non posso cifrare, quindi non ho fatto niente e non ho cancellato nulla:\n  %s",
+		len(problemi), voce, strings.Join(estremi, "\n  "))
 }
 
 func safeJoin(root, name string) (string, error) {

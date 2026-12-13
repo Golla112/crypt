@@ -37,6 +37,11 @@ Per sicurezza, prima di cancellare riapre il contenitore e confronta ogni file
 con l'originale (dimensione e SHA-256). Se un file non torna uguale, la cartella
 resta al suo posto.
 
+Se dentro la cartella c'è una voce che il contenitore non sa salvare (un
+collegamento, un file speciale, o il programma stesso), il programma si ferma
+prima di scrivere: non crea il contenitore e non cancella niente. Meglio un
+errore che un file perso.
+
 La scelta **6** fa il contrario: apre
 `C:\Users\gioel\Desktop\Nuova cartella.crtf`, chiede solo la password e rimette
 tutto in `C:\Users\gioel\Desktop\Nuova cartella`. Il file `.crtf` resta al suo
