@@ -1,0 +1,880 @@
+// crittografa.exe - cifra e decifra file e cartelle con la password scelta dall'utente.
+// AES-256-GCM a blocchi + chiave derivata con PBKDF2-HMAC-SHA256.
+//
+// Due modi di lavoro:
+//   - file singoli: ogni file diventa nome.est.crtf
+//   - contenitore: una cartella intera diventa un solo file .crtf (nomi compresi)
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	chunkSize  = 1 << 20 // 1 MiB in chiaro per blocco
+	tagSize    = 16
+	keyLen     = 32
+	saltSize   = 16
+	nonceSize  = 12
+	iterations = 600000
+
+	tagFile  = "CRT1" // file singolo
+	tagDir   = "CRT2" // cartella in un contenitore
+	suffix   = ".crtf"
+	hdrLen   = len(tagFile) + saltSize + (nonceSize - 4)
+	menuText = `Cosa vuoi fare?
+  1) cifrare file e cartelle (ogni file diventa .crtf)
+  2) decifrare file .crtf
+  3) chiudere una cartella in un solo file .crtf
+  4) ripristinare una cartella da un file .crtf
+Scelta: `
+)
+
+var (
+	stdin    = bufio.NewReader(os.Stdin)
+	password string
+	keys     = map[string][]byte{}
+
+	// buildMode vale "decrypt" nella copia decrypt.exe.
+	buildMode string
+)
+
+func main() {
+	opts := options{}
+	flag.BoolVar(&opts.decrypt, "d", false, "decifra i file .crtf")
+	flag.BoolVar(&opts.container, "cartella", false, "chiudi la cartella in un solo file .crtf")
+	flag.BoolVar(&opts.open, "apri", false, "ripristina una cartella da un file .crtf")
+	flag.BoolVar(&opts.remove, "rimuovi", false, "dopo il successo cancella gli originali")
+	flag.StringVar(&opts.dest, "dove", "", "cartella di destinazione per -apri")
+	flag.Usage = usage
+	// Le opzioni si possono scrivere anche dopo il percorso.
+	flag.CommandLine.Parse(reorderArgs(os.Args[1:]))
+
+	path := flag.Arg(0)
+	if path == "" {
+		// Avvio con doppio clic: nessun argomento.
+		if buildMode == "decrypt" {
+			opts.decrypt = true
+			path = defaultFolder()
+			if path == "" {
+				fail(errors.New("non trovo la cartella Desktop"))
+			}
+			fmt.Printf("decrypt.exe: cerco i file cifrati in %s\n", path)
+		} else {
+			opts, path = interactive()
+		}
+	}
+
+	var err error
+	if opts.decrypt || opts.open {
+		password, err = askPassword("Password: ", false)
+	} else {
+		password, err = askPassword("Password nuova: ", true)
+	}
+	if err != nil {
+		fail(err)
+	}
+
+	switch {
+	case opts.open:
+		err = openContainer(path, opts.dest, opts.remove)
+	case opts.container:
+		out := path + suffix
+		err = makeContainer(path, out, opts.remove)
+	case opts.decrypt:
+		err = processFiles(path, true, opts.remove)
+	default:
+		err = processFiles(path, false, opts.remove)
+	}
+
+	if err != nil {
+		fail(err)
+	}
+	fmt.Println("Fatto, senza errori.")
+	pause()
+}
+
+// reorderArgs porta le opzioni davanti ai percorsi, cosi'
+// "crittografa.exe -apri x.crtf -dove D:\copia" funziona.
+func reorderArgs(args []string) []string {
+	var flags, paths []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-dove" || a == "--dove" {
+			flags = append(flags, a)
+			if i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+			continue
+		}
+		if len(a) > 1 && strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			continue
+		}
+		paths = append(paths, a)
+	}
+	return append(flags, paths...)
+}
+
+type options struct {
+	decrypt   bool
+	container bool
+	open      bool
+	remove    bool
+	dest      string
+}
+
+// interactive chiede cosa fare e quale percorso usare, quando il programma
+// si apre con un doppio clic (nessun argomento). Un percorso vuoto non fa
+// niente: il programma non tocca il PC.
+func interactive() (options, string) {
+	var o options
+	fmt.Print(menuText)
+	choice := strings.TrimSpace(askLine(""))
+	switch choice {
+	case "", "1":
+	case "2":
+		o.decrypt = true
+	case "3":
+		o.container = true
+	case "4":
+		o.open = true
+	default:
+		fail(fmt.Errorf("scelta non valida: %q", choice))
+	}
+
+	prompt := "Percorso del file o della cartella: "
+	if o.open {
+		prompt = "Percorso del file .crtf: "
+	} else if o.container {
+		prompt = "Cartella da chiudere in un solo file: "
+	}
+	fmt.Println("Puoi anche trascinare il file o la cartella dentro questa finestra.")
+
+	path := strings.Trim(strings.TrimSpace(askLine(prompt)), "\"")
+	if path == "" {
+		path = defaultFolder()
+		if path == "" {
+			fail(errors.New("non trovo la cartella Desktop"))
+		}
+		fmt.Printf("Percorso vuoto: uso la cartella %s\n", path)
+	}
+
+	if o.open {
+		o.dest = strings.Trim(strings.TrimSpace(askLine("Dove ripristinare (Invio = dove era prima): ")), "\"")
+		return o, path
+	}
+
+	domanda := "Cancellare gli originali dopo aver cifrato? [s/N]: "
+	if o.decrypt {
+		domanda = "Cancellare i file .crtf dopo aver decifrato? [s/N]: "
+	}
+	ans := strings.ToLower(strings.TrimSpace(askLine(domanda)))
+	o.remove = ans == "s" || ans == "si" || ans == "sì"
+	return o, path
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `Uso:
+  crittografa.exe [opzioni] <file o cartella>
+  crittografa.exe            (doppio clic: ti chiede cosa fare, Invio = Desktop)
+  decrypt.exe                (decifra tutto quello che trova in Desktop)
+
+Opzioni:
+  -d          decifra i file .crtf
+  -cartella   chiudi la cartella in un solo file .crtf (nomi compresi)
+  -apri       ripristina una cartella da un file .crtf
+  -dove <dir> cartella di destinazione per -apri
+  -rimuovi    dopo il successo cancella gli originali
+
+Esempi:
+  crittografa.exe Documenti\importante.pdf
+  crittografa.exe -rimuovi Documenti\privato
+  crittografa.exe -d Documenti\privato
+  crittografa.exe -cartella -rimuovi Documenti\privato
+  crittografa.exe -apri Documenti\privato.crtf -dove D:\ripristino
+`)
+}
+
+func fail(err error) {
+	fmt.Fprintf(os.Stderr, "Errore: %v\n", err)
+	pause()
+	os.Exit(1)
+}
+
+// ---------- password ----------
+
+var procSetConsoleMode = syscall.NewLazyDLL("kernel32.dll").NewProc("SetConsoleMode")
+
+func askLine(prompt string) string {
+	fmt.Print(prompt)
+	line, _ := stdin.ReadString('\n')
+	return strings.TrimRight(line, "\r\n")
+}
+
+func askPassword(prompt string, confirm bool) (string, error) {
+	first, err := readHidden(prompt)
+	if err != nil {
+		return "", err
+	}
+	if first == "" {
+		return "", errors.New("password vuota")
+	}
+	if confirm {
+		second, err := readHidden("Ripeti la password: ")
+		if err != nil {
+			return "", err
+		}
+		if first != second {
+			return "", errors.New("le password non sono uguali")
+		}
+	}
+	return first, nil
+}
+
+// readHidden legge una riga senza mostrarla, quando lo stdin e' un terminale.
+func readHidden(prompt string) (string, error) {
+	fmt.Print(prompt)
+
+	h := syscall.Handle(os.Stdin.Fd())
+	var oldMode uint32
+	hidden := false
+	if err := syscall.GetConsoleMode(h, &oldMode); err == nil {
+		const enableEcho = 0x0004
+		if r, _, _ := procSetConsoleMode.Call(uintptr(h), uintptr(oldMode&^enableEcho)); r != 0 {
+			hidden = true
+		}
+	}
+
+	line, err := stdin.ReadString('\n')
+
+	if hidden {
+		procSetConsoleMode.Call(uintptr(h), uintptr(oldMode))
+	}
+	fmt.Println()
+
+	if err != nil && line == "" {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+func pause() {
+	h := syscall.Handle(os.Stdin.Fd())
+	var mode uint32
+	if err := syscall.GetConsoleMode(h, &mode); err != nil {
+		return // stdin non e' un terminale: nessuna pausa
+	}
+	fmt.Print("Premi Invio per chiudere...")
+	stdin.ReadString('\n')
+}
+
+// ---------- chiavi ----------
+
+// selfPath e' il percorso del programma in esecuzione: non lo cifriamo mai,
+// cosi' si puo' sempre tornare indietro.
+var selfPath = func() string {
+	if p, err := os.Executable(); err == nil {
+		return strings.ToLower(p)
+	}
+	return ""
+}()
+
+// isSelf dice se il file e' il programma stesso o il suo gemello decrypt.exe:
+// quelli non si cifrano mai.
+func isSelf(p string) bool {
+	if selfPath != "" && strings.ToLower(p) == selfPath {
+		return true
+	}
+	switch strings.ToLower(filepath.Base(p)) {
+	case "crittografa.exe", "decrypt.exe":
+		return true
+	}
+	return false
+}
+
+// defaultFolder e' la cartella usata quando non scrivi un percorso.
+func defaultFolder() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	for _, name := range []string{"Desktop", "Scrivania"} {
+		p := filepath.Join(home, name)
+		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// peekKind legge i primi 4 byte e dice se e' un file singolo o un contenitore.
+func peekKind(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := make([]byte, 4)
+	if _, err := io.ReadFull(f, h); err != nil {
+		return "", errors.New("file troppo corto o rovinato")
+	}
+	return string(h), nil
+}
+
+// restoreOne decifra un .crtf qualunque: file singolo o contenitore di cartella.
+func restoreOne(path string) error {
+	kind, err := peekKind(path)
+	if err != nil {
+		return err
+	}
+	if kind == tagDir {
+		return openContainer(path, "", false)
+	}
+	return decryptFile(path)
+}
+
+func keyFor(salt []byte) ([]byte, error) {
+	if k, ok := keys[string(salt)]; ok {
+		return k, nil
+	}
+	k, err := pbkdf2.Key(sha256.New, password, salt, iterations, keyLen)
+	if err != nil {
+		return nil, err
+	}
+	keys[string(salt)] = k
+	return k, nil
+}
+
+// ---------- cifratura a blocchi ----------
+
+// encryptStream scrive l'intestazione (tipo, sale, base) e poi i blocchi cifrati.
+func encryptStream(dst io.Writer, src io.Reader, kind string) error {
+	salt := make([]byte, saltSize)
+	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+		return err
+	}
+	key, err := keyFor(salt)
+	if err != nil {
+		return err
+	}
+	gcm, err := newGCM(key)
+	if err != nil {
+		return err
+	}
+
+	base := make([]byte, nonceSize-4)
+	if _, err := io.ReadFull(rand.Reader, base); err != nil {
+		return err
+	}
+
+	hdr := make([]byte, 0, hdrLen)
+	hdr = append(hdr, kind...)
+	hdr = append(hdr, salt...)
+	hdr = append(hdr, base...)
+	if _, err := dst.Write(hdr); err != nil {
+		return err
+	}
+
+	nonce := make([]byte, nonceSize)
+	copy(nonce, base)
+	buf := make([]byte, chunkSize)
+	var counter uint32
+
+	for {
+		n, rerr := io.ReadFull(src, buf)
+		if n > 0 {
+			binary.BigEndian.PutUint32(nonce[len(base):], counter)
+			if _, err := dst.Write(gcm.Seal(nil, nonce, buf[:n], nil)); err != nil {
+				return err
+			}
+			counter++
+		}
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
+// decryptStream legge l'intestazione, controlla il tipo e scrive il contenuto in chiaro.
+func decryptStream(dst io.Writer, src io.Reader) (string, error) {
+	hdr := make([]byte, hdrLen)
+	if _, err := io.ReadFull(src, hdr); err != nil {
+		return "", errors.New("file troppo corto o rovinato")
+	}
+	kind := string(hdr[:4])
+	if kind != tagFile && kind != tagDir {
+		return "", errors.New("questo file non e' stato criptato da questo programma")
+	}
+	salt := hdr[4 : 4+saltSize]
+	base := hdr[4+saltSize:]
+
+	key, err := keyFor(salt)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := newGCM(key)
+	if err != nil {
+		return "", err
+	}
+
+	nonce := make([]byte, nonceSize)
+	copy(nonce, base)
+	buf := make([]byte, chunkSize+tagSize)
+	var counter uint32
+
+	for {
+		n, rerr := io.ReadFull(src, buf)
+		if n > 0 {
+			binary.BigEndian.PutUint32(nonce[len(base):], counter)
+			pt, err := gcm.Open(nil, nonce, buf[:n], nil)
+			if err != nil {
+				return "", errors.New("password sbagliata o file rovinato")
+			}
+			if _, err := dst.Write(pt); err != nil {
+				return "", err
+			}
+			counter++
+		}
+		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+			return kind, nil
+		}
+		if rerr != nil {
+			return "", rerr
+		}
+	}
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// ---------- file singoli ----------
+
+func processFiles(root string, decrypt, removePlain bool) error {
+	files, err := collect(root, decrypt)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		fmt.Println("Nessun file da elaborare.")
+		return nil
+	}
+	fmt.Printf("%d file da elaborare.\n", len(files))
+
+	errs := 0
+	for _, f := range files {
+		var err error
+		if decrypt {
+			err = restoreOne(f)
+		} else {
+			err = encryptFile(f, removePlain)
+		}
+		if err != nil {
+			errs++
+			fmt.Printf("ERRORE  %s: %v\n", f, err)
+			continue
+		}
+		if decrypt {
+			fmt.Printf("ok      %s\n", f)
+		} else {
+			fmt.Printf("ok      %s%s\n", f, suffix)
+		}
+	}
+	if errs > 0 {
+		return fmt.Errorf("%d file non elaborati", errs)
+	}
+	return nil
+}
+
+func collect(root string, decrypt bool) ([]string, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		if decrypt && !strings.HasSuffix(root, suffix) {
+			return nil, fmt.Errorf("%s non e' un file %s", root, suffix)
+		}
+		if !decrypt && strings.HasSuffix(root, suffix) {
+			return nil, fmt.Errorf("%s e' gia' criptato", root)
+		}
+		return []string{root}, nil
+	}
+
+	var files []string
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || strings.HasSuffix(d.Name(), ".part") {
+			return nil
+		}
+		if isSelf(p) {
+			fmt.Printf("salto il programma  %s\n", p)
+			return nil
+		}
+		isCrypted := strings.HasSuffix(d.Name(), suffix)
+		if decrypt == isCrypted {
+			files = append(files, p)
+		}
+		return nil
+	})
+	return files, err
+}
+
+func encryptFile(path string, removePlain bool) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	outPath := path + suffix
+	tmpPath := outPath + ".part"
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		out.Close()
+		if !done {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	if err := encryptStream(out, in, tagFile); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		return err
+	}
+	done = true
+
+	// Chiudi il file in chiaro prima di cancellarlo: su Windows non si
+	// puo' cancellare un file ancora aperto.
+	if err := in.Close(); err != nil {
+		return err
+	}
+	if removePlain {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("file criptato, ma non ho potuto cancellare l'originale: %v", err)
+		}
+	}
+	return nil
+}
+
+func decryptFile(path string) error {
+	in, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	outPath := strings.TrimSuffix(path, suffix)
+	tmpPath := outPath + ".part"
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		out.Close()
+		if !done {
+			os.Remove(tmpPath)
+		}
+	}()
+
+	kind, err := decryptStream(out, in)
+	if err != nil {
+		return err
+	}
+	if kind != tagFile {
+		return errors.New("questo e' un contenitore di cartella: usa -apri")
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		return err
+	}
+	done = true
+	return nil
+}
+
+// ---------- cartella in un solo file ----------
+
+func makeContainer(srcDir, outFile string, removeSrc bool) error {
+	srcAbs, err := filepath.Abs(srcDir)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(srcAbs)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s non e' una cartella", srcDir)
+	}
+	outAbs, err := filepath.Abs(outFile)
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(outAbs+string(os.PathSeparator), srcAbs+string(os.PathSeparator)) {
+		return errors.New("il file .crtf non puo' stare dentro la cartella da chiudere")
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(outAbs), "crittografa-*.tar")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	tw := tar.NewWriter(tmp)
+	count := 0
+	walkErr := filepath.WalkDir(srcAbs, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcAbs, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		if isSelf(p) {
+			fmt.Printf("salto il programma  %s\n", rel)
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			fmt.Printf("salto il collegamento  %s\n", rel)
+			return nil
+		}
+		if !fi.IsDir() && !fi.Mode().IsRegular() {
+			fmt.Printf("salto il file speciale %s\n", rel)
+			return nil
+		}
+		hdr, err := tar.FileInfoHeader(fi, "")
+		if err != nil {
+			return err
+		}
+		name := filepath.ToSlash(rel)
+		if fi.IsDir() {
+			name += "/"
+		}
+		hdr.Name = name
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		if fi.IsDir() {
+			return nil
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(tw, f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if walkErr != nil {
+		tw.Close()
+		return walkErr
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	partPath := outAbs + ".part"
+	out, err := os.Create(partPath)
+	if err != nil {
+		return err
+	}
+	done := false
+	defer func() {
+		out.Close()
+		if !done {
+			os.Remove(partPath)
+		}
+	}()
+
+	if err := encryptStream(out, tmp, tagDir); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(partPath, outAbs); err != nil {
+		return err
+	}
+	done = true
+
+	fmt.Printf("cartella chiusa: %s (%d file)\n", outAbs, count)
+
+	tmp.Close()
+	if removeSrc {
+		if err := os.RemoveAll(srcAbs); err != nil {
+			return fmt.Errorf("contenitore creato, ma non ho potuto cancellare la cartella: %v", err)
+		}
+	}
+	return nil
+}
+
+func openContainer(container, dest string, removeContainer bool) error {
+	if !strings.HasSuffix(container, suffix) {
+		return fmt.Errorf("%s non ha l'estensione %s", container, suffix)
+	}
+	destAbs := dest
+	if destAbs == "" {
+		destAbs = strings.TrimSuffix(container, suffix)
+	}
+	destAbs, err := filepath.Abs(destAbs)
+	if err != nil {
+		return err
+	}
+	if entries, err := os.ReadDir(destAbs); err == nil && len(entries) > 0 {
+		return fmt.Errorf("%s esiste gia' e non e' vuota: scegli un'altra cartella con -dove", destAbs)
+	}
+
+	in, err := os.Open(container)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp("", "crittografa-*.tar")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	defer tmp.Close()
+
+	kind, err := decryptStream(tmp, in)
+	if err != nil {
+		return err
+	}
+	if kind != tagDir {
+		return errors.New("questo file e' un file singolo: usa -d")
+	}
+
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(destAbs, 0o755); err != nil {
+		return err
+	}
+
+	tr := tar.NewReader(tmp)
+	count := 0
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		target, err := safeJoin(destAbs, hdr.Name)
+		if err != nil {
+			return err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			mode := os.FileMode(hdr.Mode).Perm()
+			if mode == 0 {
+				mode = 0o644
+			}
+			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode|0o200)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(f, tr); err != nil {
+				f.Close()
+				return err
+			}
+			if err := f.Close(); err != nil {
+				return err
+			}
+			os.Chtimes(target, time.Now(), hdr.ModTime)
+			count++
+		}
+	}
+
+	fmt.Printf("cartella ripristinata: %s (%d file)\n", destAbs, count)
+
+	if removeContainer {
+		if err := in.Close(); err != nil {
+			return err
+		}
+		if err := os.Remove(container); err != nil {
+			return fmt.Errorf("cartella ripristinata, ma non ho potuto cancellare il contenitore: %v", err)
+		}
+	}
+	return nil
+}
+
+func safeJoin(root, name string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(name))
+	if filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" || clean == ".." ||
+		strings.HasPrefix(clean, ".."+string(os.PathSeparator)) || clean == "." {
+		return "", fmt.Errorf("percorso non sicuro nel contenitore: %s", name)
+	}
+	return filepath.Join(root, clean), nil
+}
