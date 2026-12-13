@@ -26,6 +26,7 @@ Cosa vuoi fare?
   3) chiudere una cartella in un solo file .crtf
   4) ripristinare una cartella da un file .crtf
   5) chiudere la cartella importante
+  6) riaprire la cartella importante
 Scelta:
 ```
 
@@ -35,6 +36,11 @@ percorso e non chiede se cancellare gli originali, perché li cancella sempre.
 Per sicurezza, prima di cancellare riapre il contenitore e confronta ogni file
 con l'originale (dimensione e SHA-256). Se un file non torna uguale, la cartella
 resta al suo posto.
+
+La scelta **6** fa il contrario: apre
+`C:\Users\gioel\Desktop\Nuova cartella.crtf`, chiede solo la password e rimette
+tutto in `C:\Users\gioel\Desktop\Nuova cartella`. Il file `.crtf` resta al suo
+posto, così puoi riprovare se qualcosa va storto.
 
 - `Percorso del file o della cartella:` — scrivilo o trascinalo nella finestra.
   Se lasci vuoto, usa la cartella **Desktop**.

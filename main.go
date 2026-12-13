@@ -46,10 +46,8 @@ const (
   3) chiudere una cartella in un solo file .crtf
   4) ripristinare una cartella da un file .crtf
   5) chiudere la cartella importante
+  6) riaprire la cartella importante
 Scelta: `
-
-	// importantFolder e' la cartella della scelta 5.
-	importantFolder = `C:\Users\gioel\Desktop\Nuova cartella`
 )
 
 var (
@@ -60,6 +58,9 @@ var (
 
 	// buildMode vale "decrypt" nella copia decrypt.exe.
 	buildMode string
+
+	// importantFolder e' la cartella delle scelte 5 e 6.
+	importantFolder = `C:\Users\gioel\Desktop\Nuova cartella`
 )
 
 func main() {
@@ -164,6 +165,15 @@ func interactive() (options, string) {
 		o.container = true
 	case "4":
 		o.open = true
+	case "6":
+		// Riapre la cartella importante: solo la password.
+		cont := importantFolder + suffix
+		if _, err := os.Stat(cont); err != nil {
+			fail(fmt.Errorf("non trovo %s: prima cifra la cartella con la scelta 5", cont))
+		}
+		o.open = true
+		fmt.Printf("Cartella importante: %s\n", cont)
+		return o, cont
 	case "5":
 		// Cartella fissa: non chiedo il percorso ne' se cancellare gli
 		// originali. Prima di cancellare, il contenitore viene controllato.
@@ -228,6 +238,7 @@ Esempi:
   crittografa.exe -rimuovi Documenti\privato
   crittografa.exe -d Documenti\privato
   scelta 5 nel menu: chiude la cartella importante, chiede solo la password
+  scelta 6 nel menu: la riapre, chiede solo la password
 
   crittografa.exe -cartella -rimuovi Documenti\privato
   crittografa.exe -apri Documenti\privato.crtf -dove D:\ripristino
