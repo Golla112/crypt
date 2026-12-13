@@ -33,6 +33,10 @@ Scelta:
 - `Cancellare gli originali dopo aver cifrato? [s/N]:`
 - `Password nuova:` e `Ripeti la password:` — i caratteri non si vedono.
 
+Durante il lavoro una riga mostra percentuale, nome del file e tempo rimasto,
+per esempio ` 42%  foto-2024.zip  restano 1m20s`. Se l'output va in un file o in
+una pipe, la riga non compare.
+
 Doppio clic su `decrypt.exe`: chiede solo la password e decifra tutto quello che
 trova in Desktop, sia file singoli sia contenitori di cartella.
 

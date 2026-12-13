@@ -341,15 +341,24 @@ func peekKind(path string) (string, error) {
 }
 
 // restoreOne decifra un .crtf qualunque: file singolo o contenitore di cartella.
-func restoreOne(path string) error {
+// Con remove cancella il .crtf dopo il ripristino.
+func restoreOne(path string, remove bool) error {
 	kind, err := peekKind(path)
 	if err != nil {
 		return err
 	}
 	if kind == tagDir {
-		return openContainer(path, "", false)
+		return openContainer(path, "", remove)
 	}
-	return decryptFile(path)
+	if err := decryptFile(path); err != nil {
+		return err
+	}
+	if remove {
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("file decifrato, ma non ho potuto cancellare il .crtf: %v", err)
+		}
+	}
+	return nil
 }
 
 func keyFor(salt []byte) ([]byte, error) {
@@ -364,10 +373,119 @@ func keyFor(salt []byte) ([]byte, error) {
 	return k, nil
 }
 
+// ---------- barra di avanzamento ----------
+
+// progress mostra percentuale, file corrente e tempo rimasto. Disegna solo
+// quando l'uscita e' una finestra terminale; con l'uscita in un file non scrive.
+type progress struct {
+	total   int64
+	done    int64
+	label   string
+	start   time.Time
+	last    time.Time
+	tty     bool
+	lastLen int
+}
+
+func newProgress(total int64, label string) *progress {
+	p := &progress{total: total, label: label, start: time.Now(), tty: isTerminal(os.Stdout)}
+	if p.tty {
+		p.draw()
+	}
+	return p
+}
+
+func isTerminal(f *os.File) bool {
+	var mode uint32
+	return syscall.GetConsoleMode(syscall.Handle(f.Fd()), &mode) == nil
+}
+
+func (p *progress) add(n int) {
+	if p == nil || !p.tty || p.total <= 0 {
+		return
+	}
+	p.done += int64(n)
+	if p.done >= p.total || time.Since(p.last) >= 100*time.Millisecond {
+		p.last = time.Now()
+		p.draw()
+	}
+}
+
+func (p *progress) finish() {
+	if p == nil || !p.tty {
+		return
+	}
+	if p.total > 0 {
+		p.done = p.total
+	}
+	p.draw()
+	fmt.Println()
+}
+
+func (p *progress) draw() {
+	percent := 100
+	if p.total > 0 {
+		percent = int(p.done * 100 / p.total)
+		if percent > 100 {
+			percent = 100
+		}
+	}
+	resto := ""
+	if p.done > 0 && p.total > p.done {
+		elapsed := time.Since(p.start)
+		rimanente := time.Duration(float64(elapsed) * float64(p.total-p.done) / float64(p.done))
+		resto = "  restano " + shortDuration(rimanente)
+	}
+	label := p.label
+	if len(label) > 38 {
+		label = "..." + label[len(label)-35:]
+	}
+	line := fmt.Sprintf("%3d%%  %s%s", percent, label, resto)
+	fmt.Printf("\r%s%s", line, strings.Repeat(" ", max(0, p.lastLen-len(line))))
+	p.lastLen = len(line)
+}
+
+func shortDuration(d time.Duration) string {
+	switch {
+	case d < time.Second:
+		return "meno di 1s"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	default:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	}
+}
+
+func fileSize(f *os.File) int64 {
+	if st, err := f.Stat(); err == nil {
+		return st.Size()
+	}
+	return 0
+}
+
+// countingReader racconta alla barra quanto e' stato letto.
+type countingReader struct {
+	r io.Reader
+	p *progress
+}
+
+func (c countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	if n > 0 {
+		c.p.add(n)
+	}
+	return n, err
+}
+
 // ---------- cifratura a blocchi ----------
 
 // encryptStream scrive l'intestazione (tipo, sale, base) e poi i blocchi cifrati.
-func encryptStream(dst io.Writer, src io.Reader, kind string) error {
+func encryptStream(dst io.Writer, src io.Reader, kind string, prog *progress) error {
+	if prog != nil {
+		src = countingReader{r: src, p: prog}
+	}
 	salt := make([]byte, saltSize)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return err
@@ -418,7 +536,10 @@ func encryptStream(dst io.Writer, src io.Reader, kind string) error {
 }
 
 // decryptStream legge l'intestazione, controlla il tipo e scrive il contenuto in chiaro.
-func decryptStream(dst io.Writer, src io.Reader) (string, error) {
+func decryptStream(dst io.Writer, src io.Reader, prog *progress) (string, error) {
+	if prog != nil {
+		src = countingReader{r: src, p: prog}
+	}
 	hdr := make([]byte, hdrLen)
 	if _, err := io.ReadFull(src, hdr); err != nil {
 		return "", errors.New("file troppo corto o rovinato")
@@ -491,7 +612,7 @@ func processFiles(root string, decrypt, removePlain bool) error {
 	for _, f := range files {
 		var err error
 		if decrypt {
-			err = restoreOne(f)
+			err = restoreOne(f, removePlain)
 		} else {
 			err = encryptFile(f, removePlain)
 		}
@@ -555,6 +676,8 @@ func encryptFile(path string, removePlain bool) error {
 	}
 	defer in.Close()
 
+	prog := newProgress(fileSize(in), filepath.Base(path))
+
 	outPath := path + suffix
 	tmpPath := outPath + ".part"
 	out, err := os.Create(tmpPath)
@@ -569,7 +692,7 @@ func encryptFile(path string, removePlain bool) error {
 		}
 	}()
 
-	if err := encryptStream(out, in, tagFile); err != nil {
+	if err := encryptStream(out, in, tagFile, prog); err != nil {
 		return err
 	}
 	if err := out.Sync(); err != nil {
@@ -582,6 +705,7 @@ func encryptFile(path string, removePlain bool) error {
 		return err
 	}
 	done = true
+	prog.finish()
 
 	// Chiudi il file in chiaro prima di cancellarlo: su Windows non si
 	// puo' cancellare un file ancora aperto.
@@ -604,6 +728,7 @@ func decryptFile(path string) error {
 	defer in.Close()
 
 	outPath := strings.TrimSuffix(path, suffix)
+	prog := newProgress(fileSize(in), filepath.Base(outPath))
 	tmpPath := outPath + ".part"
 	out, err := os.Create(tmpPath)
 	if err != nil {
@@ -617,7 +742,7 @@ func decryptFile(path string) error {
 		}
 	}()
 
-	kind, err := decryptStream(out, in)
+	kind, err := decryptStream(out, in, prog)
 	if err != nil {
 		return err
 	}
@@ -634,6 +759,7 @@ func decryptFile(path string) error {
 		return err
 	}
 	done = true
+	prog.finish()
 	return nil
 }
 
@@ -666,6 +792,7 @@ func makeContainer(srcDir, outFile string, removeSrc bool) error {
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 
+	fmt.Println("Preparo la lista dei file...")
 	tw := tar.NewWriter(tmp)
 	count := 0
 	walkErr := filepath.WalkDir(srcAbs, func(p string, d fs.DirEntry, err error) error {
@@ -731,6 +858,8 @@ func makeContainer(srcDir, outFile string, removeSrc bool) error {
 		return err
 	}
 
+	prog := newProgress(fileSize(tmp), filepath.Base(outAbs))
+
 	partPath := outAbs + ".part"
 	out, err := os.Create(partPath)
 	if err != nil {
@@ -744,7 +873,7 @@ func makeContainer(srcDir, outFile string, removeSrc bool) error {
 		}
 	}()
 
-	if err := encryptStream(out, tmp, tagDir); err != nil {
+	if err := encryptStream(out, tmp, tagDir, prog); err != nil {
 		return err
 	}
 	if err := out.Sync(); err != nil {
@@ -757,6 +886,7 @@ func makeContainer(srcDir, outFile string, removeSrc bool) error {
 		return err
 	}
 	done = true
+	prog.finish()
 
 	fmt.Printf("cartella chiusa: %s (%d file)\n", outAbs, count)
 
@@ -799,10 +929,12 @@ func openContainer(container, dest string, removeContainer bool) error {
 	defer os.Remove(tmpPath)
 	defer tmp.Close()
 
-	kind, err := decryptStream(tmp, in)
+	prog := newProgress(fileSize(in), filepath.Base(container))
+	kind, err := decryptStream(tmp, in, prog)
 	if err != nil {
 		return err
 	}
+	prog.finish()
 	if kind != tagDir {
 		return errors.New("questo file e' un file singolo: usa -d")
 	}
