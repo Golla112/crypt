@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -44,13 +45,18 @@ const (
   2) decifrare file .crtf
   3) chiudere una cartella in un solo file .crtf
   4) ripristinare una cartella da un file .crtf
+  5) chiudere la cartella importante
 Scelta: `
+
+	// importantFolder e' la cartella della scelta 5.
+	importantFolder = `C:\Users\gioel\Desktop\Nuova cartella`
 )
 
 var (
 	stdin    = bufio.NewReader(os.Stdin)
-	password string
-	keys     = map[string][]byte{}
+	password      string
+	keys          = map[string][]byte{}
+	cachePassword string
 
 	// buildMode vale "decrypt" nella copia decrypt.exe.
 	buildMode string
@@ -94,10 +100,10 @@ func main() {
 
 	switch {
 	case opts.open:
-		err = openContainer(path, opts.dest, opts.remove)
+		err = openContainer(path, opts.dest, opts.remove, false)
 	case opts.container:
 		out := path + suffix
-		err = makeContainer(path, out, opts.remove)
+		err = makeContainer(path, out, opts.remove, opts.verify)
 	case opts.decrypt:
 		err = processFiles(path, true, opts.remove)
 	default:
@@ -139,6 +145,7 @@ type options struct {
 	container bool
 	open      bool
 	remove    bool
+	verify    bool
 	dest      string
 }
 
@@ -157,6 +164,17 @@ func interactive() (options, string) {
 		o.container = true
 	case "4":
 		o.open = true
+	case "5":
+		// Cartella fissa: non chiedo il percorso ne' se cancellare gli
+		// originali. Prima di cancellare, il contenitore viene controllato.
+		if fi, err := os.Stat(importantFolder); err != nil || !fi.IsDir() {
+			fail(fmt.Errorf("non trovo la cartella %s", importantFolder))
+		}
+		o.container = true
+		o.remove = true
+		o.verify = true
+		fmt.Printf("Cartella importante: %s\n", importantFolder)
+		return o, importantFolder
 	default:
 		fail(fmt.Errorf("scelta non valida: %q", choice))
 	}
@@ -209,6 +227,8 @@ Esempi:
   crittografa.exe Documenti\importante.pdf
   crittografa.exe -rimuovi Documenti\privato
   crittografa.exe -d Documenti\privato
+  scelta 5 nel menu: chiude la cartella importante, chiede solo la password
+
   crittografa.exe -cartella -rimuovi Documenti\privato
   crittografa.exe -apri Documenti\privato.crtf -dove D:\ripristino
 `)
@@ -348,7 +368,7 @@ func restoreOne(path string, remove bool) error {
 		return err
 	}
 	if kind == tagDir {
-		return openContainer(path, "", remove)
+		return openContainer(path, "", remove, false)
 	}
 	if err := decryptFile(path); err != nil {
 		return err
@@ -362,6 +382,11 @@ func restoreOne(path string, remove bool) error {
 }
 
 func keyFor(salt []byte) ([]byte, error) {
+	// Se la password cambia, le chiavi vecchie non valgono piu'.
+	if cachePassword != password {
+		keys = map[string][]byte{}
+		cachePassword = password
+	}
 	if k, ok := keys[string(salt)]; ok {
 		return k, nil
 	}
@@ -765,7 +790,7 @@ func decryptFile(path string) error {
 
 // ---------- cartella in un solo file ----------
 
-func makeContainer(srcDir, outFile string, removeSrc bool) error {
+func makeContainer(srcDir, outFile string, removeSrc, verify bool) error {
 	srcAbs, err := filepath.Abs(srcDir)
 	if err != nil {
 		return err
@@ -890,6 +915,13 @@ func makeContainer(srcDir, outFile string, removeSrc bool) error {
 
 	fmt.Printf("cartella chiusa: %s (%d file)\n", outAbs, count)
 
+	if verify {
+		fmt.Println("Controllo: riapro il contenitore e confronto i file...")
+		if err := verifyContainer(outAbs, srcAbs); err != nil {
+			return fmt.Errorf("contenitore creato ma il controllo e' fallito, non ho cancellato la cartella: %v", err)
+		}
+	}
+
 	tmp.Close()
 	if removeSrc {
 		if err := os.RemoveAll(srcAbs); err != nil {
@@ -899,7 +931,7 @@ func makeContainer(srcDir, outFile string, removeSrc bool) error {
 	return nil
 }
 
-func openContainer(container, dest string, removeContainer bool) error {
+func openContainer(container, dest string, removeContainer, quiet bool) error {
 	if !strings.HasSuffix(container, suffix) {
 		return fmt.Errorf("%s non ha l'estensione %s", container, suffix)
 	}
@@ -989,7 +1021,9 @@ func openContainer(container, dest string, removeContainer bool) error {
 		}
 	}
 
-	fmt.Printf("cartella ripristinata: %s (%d file)\n", destAbs, count)
+	if !quiet {
+		fmt.Printf("cartella ripristinata: %s (%d file)\n", destAbs, count)
+	}
 
 	if removeContainer {
 		if err := in.Close(); err != nil {
@@ -1000,6 +1034,85 @@ func openContainer(container, dest string, removeContainer bool) error {
 		}
 	}
 	return nil
+}
+
+// verifyContainer riapre il contenitore in una cartella temporanea e confronta
+// ogni file con l'originale (dimensione e SHA-256).
+func verifyContainer(container, srcDir string) error {
+	tmpDir, err := os.MkdirTemp("", "crittografa-controllo-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	if err := openContainer(container, tmpDir, false, true); err != nil {
+		return err
+	}
+
+	srcAbs, err := filepath.Abs(srcDir)
+	if err != nil {
+		return err
+	}
+
+	checked := 0
+	err = filepath.WalkDir(srcAbs, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !d.Type().IsRegular() || isSelf(p) {
+			return nil
+		}
+		rel, err := filepath.Rel(srcAbs, p)
+		if err != nil {
+			return err
+		}
+		if err := sameFile(p, filepath.Join(tmpDir, rel)); err != nil {
+			return fmt.Errorf("%s: %v", rel, err)
+		}
+		checked++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if checked == 0 {
+		return errors.New("nessun file da confrontare")
+	}
+	fmt.Printf("Controllo: %d file riletti e identici.\n", checked)
+	return nil
+}
+
+// sameFile dice se due file hanno la stessa dimensione e lo stesso SHA-256.
+func sameFile(a, b string) error {
+	sumA, sizeA, err := fileHash(a)
+	if err != nil {
+		return err
+	}
+	sumB, sizeB, err := fileHash(b)
+	if err != nil {
+		return fmt.Errorf("non riesco a rileggere la copia: %v", err)
+	}
+	if sizeA != sizeB {
+		return fmt.Errorf("dimensione diversa: %d invece di %d", sizeB, sizeA)
+	}
+	if sumA != sumB {
+		return errors.New("contenuto diverso")
+	}
+	return nil
+}
+
+func fileHash(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 func safeJoin(root, name string) (string, error) {

@@ -25,8 +25,16 @@ Cosa vuoi fare?
   2) decifrare file .crtf
   3) chiudere una cartella in un solo file .crtf
   4) ripristinare una cartella da un file .crtf
+  5) chiudere la cartella importante
 Scelta:
 ```
+
+La scelta **5** lavora su una cartella fissa:
+`C:\Users\gioel\Desktop\Nuova cartella`. Chiede solo la password: non chiede il
+percorso e non chiede se cancellare gli originali, perché li cancella sempre.
+Per sicurezza, prima di cancellare riapre il contenitore e confronta ogni file
+con l'originale (dimensione e SHA-256). Se un file non torna uguale, la cartella
+resta al suo posto.
 
 - `Percorso del file o della cartella:` — scrivilo o trascinalo nella finestra.
   Se lasci vuoto, usa la cartella **Desktop**.
